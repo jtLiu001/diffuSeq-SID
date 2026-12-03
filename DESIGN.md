@@ -1,497 +1,420 @@
-# 当前 DiffuSeq-SID 的完整形式化设计
+# DiffuSeq-SID 模型设计
 
-本文描述包内代码的**当前实际行为**。旧实验和其它模型变体不属于本文范围。
+本文定义当前实现的模型，重点说明**表示什么、学习什么、如何生成**。训练步数、文件格式、checkpoint 和评估脚本等工程细节不属于本文范围。
 
-## 1. 总流程与符号
+## 1. 任务与总体图景
 
-完整管线为：
-
-> Beauty 序列与文本特征 → 训练 RQ-VAE → 导出固定 SID → 训练连续高斯 DiffuSeq-SID → 普通 DDIM 或部分条件合法 beam 评估。
-
-| 符号 | 含义 | Beauty 默认值 |
-|---|---|---:|
-| $N$ | 合法物品数 | 12,101 |
-| $L$ | 最大历史物品数 | 20 |
-| $M$ | RQ 语义码层数 | 3 |
-| $D$ | 生成器 SID 宽度，含碰撞后缀 | 4 |
-| $K$ | 每个语义层的码表大小 | 256 |
-| $d_r$ | RQ-VAE 量化嵌入维度 | 32 |
-| $d$ | 生成器自有 SID 嵌入维度 | 128 |
-| $T$ | 高斯扩散状态数 | 32 |
-| $B$ | 每用户 beam 上限 | 评估默认 20 |
-
-物品 $i$ 的 SID 写为：
+给定用户按时间排序的历史交互序列
 
 $$
-\operatorname{SID}(i)=(c_{i,1},c_{i,2},c_{i,3},d_i).
+h=(i_1,i_2,\ldots,i_n),
 $$
 
-前三个位置是 RQ 语义码，$d_i$ 是碰撞后缀。完整四元组与真实合法物品一一对应。
-
-## 2. Beauty 数据与物品特征
-
-### 2.1 序列划分
-
-对原始用户序列，最后一个物品作为测试目标，倒数第二个物品作为验证目标，其余物品构成训练序列。验证目标不会追加到完整前缀训练样本中。
-
-设保留下来的训练序列先截取最后至多 $L$ 个物品，得到：
+模型需要预测下一个物品 $i^*$。所有物品组成集合 $\mathcal I=\{1,\ldots,N\}$，因此推荐目标可以写为学习条件分布
 
 $$
-s=(i_0,\ldots,i_{m-1}),\qquad m\le L.
+p_\theta(i^*\mid h).
 $$
 
-当前 `FullPrefixSeqData` 构造：
+模型分为两个阶段：
 
-$$
-(i_0,\ldots,i_{t-1})\longrightarrow i_t,
-\qquad t=1,\ldots,m-1.
-$$
-
-Beauty 共得到 116,259 条训练前缀。历史右侧用 $-1$ padding 到 20 个物品，padding 的 SID 嵌入置零，注意力中被屏蔽。
-
-**枚举顺序需要特别注意：当前代码是“先截取最后 20 个训练物品，再展开前缀”，不是“先在完整序列展开所有目标，再分别截取历史”。**
-
-### 2.2 物品内容特征
-
-RQ-VAE 输入为 $f_i\in\mathbb R^{768}$，特征行号必须等于零基原始物品 ID。已有特征可直接校验使用。
-
-若从原始文本生成，文本模板为：
+1. **物品离散化**：用 RQ-VAE 把物品内容特征转成语义码，再追加碰撞后缀，得到每个物品唯一的语义标识符 SID。
+2. **条件生成**：固定物品到 SID 的映射，用连续高斯扩散生成目标物品的 SID 连续表示，再通过合法物品集合上的概率分布完成推荐。
 
 ```text
-Title: <title>; Brand: <brand>; Categories: <categories[0]>; Price: <price>;
+阶段一：离线构建 SID
+
+物品内容特征 f_i
+      │
+      ▼
+   RQ-VAE
+      │
+      ▼
+M 层语义码 (c_i,1, ..., c_i,M) ──► 碰撞后缀 a_i ──► 唯一 SID
+
+
+阶段二：训练条件生成器
+
+历史物品 h ──► SID ──► 干净的生成器嵌入 H ───────────┐
+                                                    │
+目标物品 i* ──► 干净表示 y_0 ──► 加噪 x_t ──────────┤
+                                  │                 ▼
+                       可选真实码揭示集合 R ──► 双向 Transformer
+                                                    │
+                                                    ▼
+                                      目标干净表示预测 ŷ_0
+                                                    │
+                                                    ▼
+                                  合法物品分数与联合交叉熵
 ```
 
-编码模型为 `sentence-transformers/sentence-t5-xl`。文本编码只发生在数据准备阶段，不参与 RQ-VAE 或生成器的梯度训练。
+推理时没有真实目标 $i^*$。模型从标准高斯噪声出发，反复预测 $\hat y_0$ 并更新连续状态，最后对合法物品排序；也可以在反向过程中逐步固定 SID，并用 beam search 保证最终输出对应真实物品。
 
-对应代码：`scripts/prepare_beauty.py`、`scripts/prepare_item_features.py`、`diffuseq_sid/data.py`。
+## 2. 符号总表
 
-## 3. RQ-VAE 分词器
+| 符号 | 含义 |
+|---|---|
+| $N$ | 物品总数 |
+| $\mathcal I$ | 合法物品集合，$|\mathcal I|=N$ |
+| $h$ | 用户历史物品序列 |
+| $i^*$ | 待预测的目标物品 |
+| $L$ | 历史物品的最大保留数量 |
+| $M$ | RQ-VAE 的语义量化层数 |
+| $D=M+1$ | SID 总宽度：$M$ 个语义码加 1 个碰撞后缀 |
+| $K$ | 每个 RQ 语义层的码表大小 |
+| $c_{i,\ell}$ | 物品 $i$ 在第 $\ell$ 个 SID 位置上的离散码 |
+| $a_i$ | 物品 $i$ 的碰撞后缀，也记为 $c_{i,D}$ |
+| $d$ | **生成器**中每个 SID 位置的嵌入维度 |
+| $\Phi_\ell$ | 生成器在第 $\ell$ 个 SID 位置上的可训练嵌入表 |
+| $y_0(i)$ | 物品 $i$ 的干净目标连续表示，形状为 $D\times d$ |
+| $T$ | 高斯扩散的离散时间状态数，$t\in\{0,\ldots,T-1\}$ |
+| $x_t$ | 目标表示在时间 $t$ 的加噪状态 |
+| $z_t$ | 实际输入去噪网络的目标状态；它可能包含已揭示的干净码嵌入 |
+| $\mathcal R$ | 训练时揭示真实目标码的位置集合，$\mathcal R\subseteq\{1,\ldots,D\}$ |
+| $\hat y_0$ | 去噪网络对干净目标表示的预测，形状为 $D\times d$ |
+| $\mathcal A$ | 与当前已揭示或已固定码兼容的合法物品集合 |
 
-### 3.1 编码器、解码器与残差量化
+Beauty 默认实例中，$L=20$、$M=3$、$D=4$、$K=256$、$d=128$、$T=32$。
 
-默认编码器为无偏置 MLP：
+## 3. 阶段一：构建物品 SID
 
-$$
-768\rightarrow512\rightarrow256\rightarrow128\rightarrow32,
-$$
+### 3.1 RQ-VAE 语义量化
 
-中间激活为 SiLU。记：
-
-$$
-z_i=E_\psi(f_i)\in\mathbb R^{32}.
-$$
-
-解码器使用反向隐层结构和末端 L2 归一化，将三层量化嵌入之和重构回 768 维：
-
-$$
-\hat f_i=D_\psi\left(\sum_{\ell=1}^{3}q_{i,\ell}\right).
-$$
-
-这里的 $q_{i,\ell}$ 表示量化输出；训练使用 rotation trick 时，重构通路采用其梯度变换版本，离散码仍由下面的最近邻规则确定。令初始残差 $r_{i,0}=z_i$。第 $\ell$ 层的最近码和残差更新为：
-
-$$
-c_{i,\ell}=\arg\min_{c\in\{0,\ldots,255\}}
-\|r_{i,\ell-1}-e_{\ell,c}\|_2^2,
-$$
-
-$$
-q_{i,\ell}=Q_\ell(r_{i,\ell-1}),\qquad
-r_{i,\ell}=r_{i,\ell-1}-q_{i,\ell}.
-$$
-
-默认 `codebook_normalize=False`、`codebook_sim_vq=False`，因此码表输出投影为单位映射。训练默认使用 rotation trick；评估和导出使用最近码硬量化。第一次训练前向使用最多 20,000 个物品做 k-means 初始化，Beauty 实际使用全部 12,101 个物品。
-
-### 3.2 RQ-VAE 损失与训练协议
-
-记 $\operatorname{sg}[\cdot]$ 为停止梯度。当前特征没有类别字段，即 `n_cat_features=0`，重构项为逐维平方误差之和：
+设物品 $i$ 的内容特征为 $\mathbf f_i\in\mathbb R^{d_f}$，其中 $d_f$ 是内容特征维度。RQ-VAE 编码器 $E_\psi$ 将其映射为潜在向量
 
 $$
-\mathcal L_{\mathrm{rec}}(i)=\|f_i-\hat f_i\|_2^2.
+\mathbf u_i=E_\psi(\mathbf f_i)\in\mathbb R^{d_q},
 $$
 
-第 $\ell$ 层量化损失为：
+其中 $d_q$ 是量化空间的维度，$\psi$ 表示分词器参数。
+
+第 $\ell$ 层量化码本记为
 
 $$
-\mathcal L_{q,\ell}(i)=
-\|\operatorname{sg}[r_{i,\ell-1}]-q_{i,\ell}\|_2^2
-+0.25\|r_{i,\ell-1}-\operatorname{sg}[q_{i,\ell}]\|_2^2.
+\{\mathbf e_{\ell,k}\in\mathbb R^{d_q}\mid k=0,\ldots,K-1\}.
 $$
 
-批次优化目标为：
+令初始残差 $\mathbf r_{i,0}=\mathbf u_i$。第 $\ell$ 层通过最近邻搜索选择语义码：
 
 $$
-\mathcal L_{\mathrm{RQ}}=
-\frac1{|\mathcal B|}\sum_{i\in\mathcal B}
-\left(\mathcal L_{\mathrm{rec}}(i)+
-\sum_{\ell=1}^{3}\mathcal L_{q,\ell}(i)\right).
+c_{i,\ell}
+=\arg\min_{k\in\{0,\ldots,K-1\}}
+\left\|\mathbf r_{i,\ell-1}-\mathbf e_{\ell,k}\right\|_2^2.
 $$
 
-独立训练入口默认使用全部物品特征，AdamW、50,000 步、batch 64、学习率 $5\times10^{-4}$、weight decay 0.01、温度 0.2、seed 102。没有独立物品验证集或早停。
-
-### 3.3 碰撞后缀与冻结资产
-
-对语义三元组相同的物品，按物品行顺序追加从 0 开始的排名：
+对应的量化向量及新残差为
 
 $$
-d_i=\sum_{j<i}\mathbf 1
-\left[(c_{j,1},c_{j,2},c_{j,3})=(c_{i,1},c_{i,2},c_{i,3})\right].
+\mathbf q_{i,\ell}=\mathbf e_{\ell,c_{i,\ell}},
+\qquad
+\mathbf r_{i,\ell}=\mathbf r_{i,\ell-1}-\mathbf q_{i,\ell}.
 $$
 
-导出张量为 `int64[N,4]`。即使多个物品共享语义三元组，完整 SID 仍唯一。导出后 RQ-VAE 不再更新；生成器只读取固定映射，不读取 RQ 码向量。
-
-对应代码：`diffuseq_sid/tokenizer/`、`train_rqvae.py`、`export_sid.py`。
-
-## 4. DiffuSeq-SID 的表示与去噪网络
-
-### 4.1 生成器自有嵌入
-
-前三层生成器码表为：
+因此，每一层只编码上一层尚未解释的残差，而不是重复量化同一个完整输入。解码器 $D_\psi$ 使用各层量化向量之和重构内容特征：
 
 $$
-\Phi_\ell\in\mathbb R^{K\times d},\qquad \ell=1,2,3,
+\hat{\mathbf f}_i
+=D_\psi\left(\sum_{\ell=1}^{M}\mathbf q_{i,\ell}\right).
 $$
 
-碰撞位置使用：
+分词器同时优化内容重构和量化误差：
 
 $$
-\Phi_4\in\mathbb R^{N\times d}.
+\mathcal L_{\mathrm{RQ}}
+=\sum_i\left[
+\left\|\mathbf f_i-\hat{\mathbf f}_i\right\|_2^2
++\sum_{\ell=1}^{M}
+\left(
+\left\|\operatorname{sg}[\mathbf r_{i,\ell-1}]-\mathbf q_{i,\ell}\right\|_2^2
++\beta\left\|\mathbf r_{i,\ell-1}-\operatorname{sg}[\mathbf q_{i,\ell}]\right\|_2^2
+\right)
+\right].
 $$
 
-物品 $i$ 的干净目标连续表示为：
+其中 $\operatorname{sg}[\cdot]$ 表示停止梯度，$\beta>0$ 控制承诺损失强度。训练时使用 rotation trick 改善量化通路的梯度传播；导出 SID 时使用确定性的最近邻硬量化。
+
+### 3.2 碰撞后缀与唯一性
+
+仅凭 $M$ 个语义码，不同物品仍可能共享同一个组合。对语义组合相同的物品，按物品编号顺序追加后缀：
+
+$$
+a_i=\sum_{j<i}\mathbf 1
+\left[
+(c_{j,1},\ldots,c_{j,M})=(c_{i,1},\ldots,c_{i,M})
+\right].
+$$
+
+最终 SID 为
+
+$$
+\operatorname{SID}(i)
+=\mathbf c_i=(c_{i,1},\ldots,c_{i,M},a_i).
+$$
+
+完整 SID 与合法物品一一对应。生成器训练期间，映射 $i\mapsto\mathbf c_i$ 被冻结。
+
+> RQ-VAE 的码向量 $\mathbf e_{\ell,k}$ 只用于构建 SID。下文的生成器嵌入 $\Phi_\ell$ 是另一套独立参数，不能直接等同于 RQ-VAE 码本。
+
+## 4. 阶段二：SID 的连续生成表示
+
+### 4.1 生成器自己的嵌入表
+
+生成器为每个 SID 位置维护独立嵌入表：
+
+$$
+\Phi_\ell\in\mathbb R^{K\times d},\qquad \ell=1,\ldots,M,
+$$
+
+以及碰撞后缀嵌入表
+
+$$
+\Phi_D\in\mathbb R^{N\times d}.
+$$
+
+物品 $i$ 的干净连续表示由各位嵌入按行组成：
 
 $$
 y_0(i)=
-[\Phi_1[c_{i,1}];\Phi_2[c_{i,2}];\Phi_3[c_{i,3}];\Phi_4[d_i]]
-\in\mathbb R^{4\times128}.
+\begin{bmatrix}
+\Phi_1[c_{i,1}]\\
+\vdots\\
+\Phi_M[c_{i,M}]\\
+\Phi_D[a_i]
+\end{bmatrix}
+\in\mathbb R^{D\times d}.
 $$
 
-这些表由生成器训练损失更新，与 RQ-VAE 码表不是同一组参数。历史物品也使用 $\Phi_\ell$ 表示，并保持干净、未加噪。
+这里不是先生成一个 $d$ 维物品向量再拆成 $D$ 份，而是直接学习 $D$ 个位置的表示。所有 $\Phi_\ell$ 都由推荐生成器的训练目标更新。
 
-### 4.2 序列拼接与 Transformer
+历史物品也使用同一组 $\Phi_\ell$ 转成嵌入，但历史始终保持干净，不加扩散噪声。将历史 SID 位置和 $D$ 个目标 SID 位置拼接后，得到去噪网络的输入序列。每个位置还会加入位置编号、SID 层编号和扩散时间的信息。
 
-每个历史物品展开为 4 个 SID 位置，因此历史宽度为 $20\times4=80$；目标再占 4 个位置，总输入长度为 84：
+### 4.2 双向条件去噪网络
 
-$$
-X=[X_{\mathrm{history}};X_{\mathrm{target}}]
-\in\mathbb R^{84\times128}.
-$$
+去噪网络记为 $F_\theta$，参数为 $\theta$。它读取：
 
-输入先经过：
+- 干净的历史 SID 表示 $H(h)$；
+- 当前目标状态 $z_t$；
+- 扩散时间 $t$；
+- 已揭示位置 $\mathcal R$ 的标记。
 
-$$
-128\rightarrow256\rightarrow256,
-$$
-
-两层线性之间使用 Tanh。随后加入：
-
-- 可学习位置嵌入；
-- 可学习 SID 层嵌入；
-- 时间步嵌入；
-- 可选的揭示标记嵌入。
-
-时间步先缩放为 $\tau_t=1000t/T$，再经 128 维正弦／余弦编码和 MLP：
+输出只对应目标的 $D$ 个 SID 位置：
 
 $$
-128\rightarrow512\rightarrow256.
+\hat y_0=F_\theta\bigl(H(h),z_t,t,\mathcal R\bigr)
+\in\mathbb R^{D\times d}.
 $$
 
-揭示标记向量在训练开始时为零，只加到被揭示的目标位置。历史没有该标记。
+当前主干为双向 Transformer，历史与目标之间通过 self-attention 交换信息，不使用从左到右的因果注意力掩码。网络不重构历史物品。
 
-主干是双向 BERT Encoder：hidden size 256、4 层、4 头、FFN 1024、dropout 0.1，不使用因果注意力掩码。padding 历史位置被屏蔽，四个目标位置始终参与注意力。最后取目标四个位置，经输出投影：
+Beauty 默认实例使用 4 层、4 个注意力头和 256 维隐状态；这些数值只决定网络容量，不改变上述模型定义。
 
-$$
-256\rightarrow256\rightarrow128,
-$$
+## 5. 高斯扩散与部分码条件
 
-得到：
+### 5.1 前向加噪
 
-$$
-\hat y_{0|t}=f_\theta(h,z,t,V)\in\mathbb R^{4\times128}.
-$$
-
-训练与反向 DDIM 都把该输出当作干净连续表示的预测。网络不输出历史重构结果。
-
-对应代码：`diffuseq_sid/model.py`。
-
-## 5. 高斯前向过程与部分真实码条件
-
-### 5.1 `trunc_lin` 日程
-
-默认 $T=32$，并定义：
+定义 $\beta_t\in(0,1)$ 为噪声日程，并令
 
 $$
-\mathrm{scale}=1000/T,
+\bar\alpha_t=\prod_{s=0}^{t}(1-\beta_s).
 $$
 
+干净目标表示为 $y_0=y_0(i^*)$。标准高斯前向过程为
+
 $$
-\beta_{\mathrm{start}}=\mathrm{scale}\times0.0001+0.01,
+x_t=\sqrt{\bar\alpha_t}\,y_0
++\sqrt{1-\bar\alpha_t}\,\epsilon,
 \qquad
-\beta_{\mathrm{end}}=\mathrm{scale}\times0.02+0.01.
+\epsilon\sim\mathcal N(0,I).
 $$
 
-在 $[\beta_{\mathrm{start}},\beta_{\mathrm{end}}]$ 上线性取 32 个 $\beta_t$，并计算：
-
-$$
-\bar\alpha_t=\prod_{s=0}^{t}(1-\beta_s),
-\qquad
-\alpha_t=\sqrt{\bar\alpha_t},
-\qquad
-\sigma_t=\sqrt{1-\bar\alpha_t}.
-$$
-
-训练时随机采样 $t\sim U\{0,\ldots,31\}$，每个样本只进行一次该时间步的前向，不在训练中运行完整反向链。
-
-### 5.2 揭示集合
-
-令 $V\subseteq\{1,2,3,4\}$ 为真实 SID 的揭示位置集合。`clean` 和 `renoise` 训练中：
-
-$$
-|V|\sim U\{0,1,2,3\},
-$$
-
-随后均匀随机选择对应数量的位置，因此不会一次揭示全部四位。`none` 始终使用 $V=\varnothing$。
-
-### 5.3 `x0_jitter` 与加噪
-
-未揭示位置先加入小幅干净表示扰动：
+当前训练还对未揭示位置的干净表示加入小幅高斯扰动，以减弱模型对低噪目标通路的依赖。若记扰动强度为 $\sigma_0$，则实际用于加噪的起点为
 
 $$
 \tilde y_{0,\ell}=
 \begin{cases}
-y_{0,\ell},&\ell\in V,\\
-y_{0,\ell}+\sigma_0\xi_\ell,&\ell\notin V,
+y_{0,\ell}, & \ell\in\mathcal R,\\
+y_{0,\ell}+\sigma_0\xi_\ell, & \ell\notin\mathcal R,
 \end{cases}
-\qquad \xi_\ell\sim\mathcal N(0,I).
+\qquad \xi_\ell\sim\mathcal N(0,I),
 $$
 
-再统一执行：
+并用 $\tilde y_0$ 替代上式中的 $y_0$ 计算 $x_t$。
+
+### 5.2 部分真实码揭示
+
+为了训练“已知一部分 SID，再生成剩余 SID”的能力，训练样本随机揭示 $0$ 到 $D-1$ 个真实目标位置，其位置组成 $\mathcal R$。不会在同一训练样本中揭示全部 $D$ 位。
+
+网络输入 $z_t$ 有三种定义：
+
+- **`none`**：$\mathcal R=\varnothing$，$z_t=x_t$，不提供真实目标码。
+- **`clean`**：揭示位置直接输入干净码嵌入，其余位置输入加噪状态：
+  $$
+  z_{t,\ell}=
+  \begin{cases}
+  y_{0,\ell}, & \ell\in\mathcal R,\\
+  x_{t,\ell}, & \ell\notin\mathcal R.
+  \end{cases}
+  $$
+- **`renoise`**：$z_t=x_t$，揭示位置仍保留加噪状态，但网络会收到 $\mathcal R$ 的位置标记。
+
+`clean` 和 `renoise` 是连续扩散中的两种条件状态设计，不应与离散扩散的吸收态 `[MASK]` 混为一谈。
+
+### 5.3 训练与推理的时间差异
+
+训练时，每条样本随机采样一个 $t$，只执行**一次**前向加噪和**一次**去噪网络前向，然后计算推荐损失；训练不会为每条样本运行完整反向链。
+
+推理时才从高噪声开始，沿多个时间状态反复调用同一个 $F_\theta$。因此，训练学习的是不同噪声程度下的局部条件预测，推理则把这些局部预测串成完整生成过程。
+
+## 6. 合法物品概率与训练目标
+
+### 6.1 从连续表示到物品分数
+
+对任意合法物品 $i$，先读取其 SID $\mathbf c_i$，再把预测表示的各位与生成器嵌入进行比较。默认使用内积：
 
 $$
-x_t=\alpha_t\tilde y_0+\sigma_t\epsilon,
-\qquad \epsilon\sim\mathcal N(0,I).
+s_\theta(i\mid h,z_t,t,\mathcal R)
+=\sum_{\ell=1}^{D}
+\left\langle \hat y_{0,\ell},\Phi_\ell[c_{i,\ell}]\right\rangle.
 $$
 
-三种模型输入状态为：
+可选实现把内积替换为负平方欧氏距离。两种评分都得到一个 $N$ 维物品分数向量，而不是分别生成 $D$ 个互不相关的离散标签。
+
+### 6.2 兼容合法物品集合
+
+若训练揭示了真实目标在 $\mathcal R$ 上的码，则兼容物品集合为
 
 $$
-z_\ell=
-\begin{cases}
-x_{t,\ell},&\texttt{none},\\[2pt]
-\mathbf 1[\ell\in V]y_{0,\ell}+
-\mathbf 1[\ell\notin V]x_{t,\ell},&\texttt{clean},\\[2pt]
-x_{t,\ell},&\texttt{renoise}.
-\end{cases}
+\mathcal A(\mathcal R,i^*)
+=\left\{
+i\in\mathcal I\ \middle|
+c_{i,\ell}=c_{i^*,\ell},\ \forall\ell\in\mathcal R
+\right\}.
 $$
 
-`none` 与旧的无真实码条件训练状态一致。`clean` 直接输入揭示码嵌入；`renoise` 保留加噪后的码状态。它们都是连续高斯适配，**不是离散扩散的吸收态 `[MASK]`**。
+例如，第一位真实码已经揭示时，只有第一位码相同的物品保留在候选集合中；$\mathcal R=\varnothing$ 时，$\mathcal A=\mathcal I$。
 
-对应代码：`diffuseq_sid/partial_context.py`。
+在该集合上进行联合归一化：
 
-## 6. 合法物品读出与训练损失
+$$
+p_\theta(i\mid h,z_t,t,\mathcal R)
+=
+\frac{
+\mathbf 1[i\in\mathcal A(\mathcal R,i^*)]\exp s_\theta(i\mid h,z_t,t,\mathcal R)
+}{
+\sum_{j\in\mathcal A(\mathcal R,i^*)}
+\exp s_\theta(j\mid h,z_t,t,\mathcal R)
+}.
+$$
 
-### 6.1 加和物品分数
-
-默认 `dot` 评分对真实物品 $i$ 定义：
+唯一的训练损失是目标物品的负对数似然：
 
 $$
 \boxed{
-s_\theta(i)=
-\sum_{\ell=1}^{4}
-\left\langle\hat y_{0|t,\ell},\Phi_\ell[c_{i,\ell}]\right\rangle
+\mathcal L_{\mathrm{CE}}
+=-\log p_\theta(i^*\mid h,z_t,t,\mathcal R)
 }
 $$
 
-其中 $c_{i,4}=d_i$。可选 `distance` 评分将每层内积替换为负平方欧氏距离：
+并对批次取平均。连续表示的 MSE 可以作为诊断量记录，但**不参与参数优化**。
+
+### 6.3 “联合 CE”不等于“全秩物品头”
+
+这里的“联合”是指：softmax 在完整合法物品或兼容合法物品集合上归一化，目标是一个真实物品，而不是分别优化 $D$ 个 SID 位置的独立交叉熵。
+
+但物品 logit 仍由 $D$ 个位置的分数相加得到，因此输出层具有低秩、分解式结构。它既不是独立参数化的全秩物品分类头，也不是显式链式分解
 
 $$
-s_{\theta,\ell}^{\mathrm{dist}}(i)=
--\|\hat y_{0|t,\ell}-\Phi_\ell[c_{i,\ell}]\|_2^2.
+p(i\mid h)=p(c_{i,1}\mid h)
+\prod_{\ell=2}^{D}p(c_{i,\ell}\mid h,c_{i,<\ell}).
 $$
 
-### 6.2 兼容合法物品集合与联合 CE
+## 7. 推理：从噪声到合法推荐
 
-训练目标物品为 $i^*$，其真实码为 $c^*$。与揭示集合兼容的物品集合为：
+### 7.1 普通 DDIM 反向链
 
-$$
-\mathcal A(V)=
-\{i:c_{i,\ell}=c^*_\ell,\ \forall\ell\in V\}.
-$$
-
-当 $V=\varnothing$ 时，$\mathcal A(V)$ 是全部 $N$ 个合法物品。不兼容物品的 logit 置为 $-\infty$，唯一参与反向传播的损失为：
+普通推理不提供真实目标码，即 $\mathcal R=\varnothing$。从
 
 $$
-\boxed{
-\mathcal L_{\mathrm{CE}}=
--\log\frac{\exp s_\theta(i^*)}
-{\sum_{i\in\mathcal A(V)}\exp s_\theta(i)}
-}
+x_{T-1}\sim\mathcal N(0,I)
 $$
 
-批次损失取平均。连续 MSE 只记录，不优化；原 DiffuSeq 的 `decoder_nll`、`tT_loss` 和历史重构损失均不参与当前训练。
-
-这里必须区分三个概念：
-
-1. **联合归一化**：在完整合法物品或兼容物品集合上计算 softmax；
-2. **加和读出**：物品 logit 仍是四个位置分数之和，单次前向下不是独立全秩物品头；
-3. **部分条件化**：固定码后重新前向可让剩余表示依赖固定码，但不等于 TIGER 的显式链式分解 $p(c_\ell\mid h,c_{<\ell})$。
-
-对应代码：`diffuseq_sid/joint_ce.py`、`diffuseq_sid/partial_context.py`。
-
-## 7. 生成器优化与 checkpoint
-
-默认使用 AdamW、1,000 步、batch 1024、学习率 $10^{-4}$、weight decay 0、seed 102。学习率按总标尺 $S$ 线性衰减：
+开始，在当前状态 $x_t$ 预测 $\hat y_0$，再估计噪声
 
 $$
-\eta_k=\eta_0\max\left(0,1-\frac{k}{S}\right),
+\hat\epsilon_t
+=\frac{x_t-\sqrt{\bar\alpha_t}\,\hat y_0}
+{\sqrt{1-\bar\alpha_t}}.
 $$
 
-默认 $S=1000$。没有早停或基于验证集选择最佳 checkpoint。
-
-默认每 250 步及最后一步保存模型、AdamW、scheduler、Python／NumPy／PyTorch RNG、固定 SID、完整配置和最近指标，同时更新 `checkpoint_final.pt`。续训从保存的 `iter+1` 开始。
-
-对应代码：`train.py`、`diffuseq_sid/runtime.py`。
-
-## 8. 普通 DDIM 完整链
-
-从标准高斯噪声开始：
+对下一个较低噪声状态 $s<t$，执行确定性 DDIM 更新：
 
 $$
-x\sim\mathcal N(0,I),\qquad x\in\mathbb R^{4\times128}.
+x_s=\sqrt{\bar\alpha_s}\,\hat y_0
++\sqrt{1-\bar\alpha_s}\,\hat\epsilon_t.
 $$
 
-反向状态索引按以下规则生成：
+除初始噪声外，该过程不再注入随机性。到达最后一个状态后，按第 6 节定义的物品分数对全部合法物品排序，直接输出 Top-$k$ 推荐。
+
+这条路径**不需要逐位置 rounding**：最终推荐依据是合法物品分数，而不是把每个连续位置独立吸附到最近码。
+
+### 7.2 部分条件合法 beam search
+
+第二条推理路径在反向过程中逐步固定 SID。用
 
 $$
-g=\max(1,\lfloor T/\texttt{nfe}\rfloor),
+\mathcal F=\{(\ell,b_\ell)\}
 $$
 
-从 $T-1$ 到 0 按间隔 $g$ 取状态，若末尾不是 0 则追加 0。因此 `T=32、nfe=20` 时 $g=1$，实际访问 32 个状态，而不是 20 个。
-
-每个状态执行一次无揭示条件的网络前向，令 $\hat x_0=\hat y_{0|t}$，再计算：
+表示模型已经确定的“位置—码”赋值，其中 $b_\ell$ 是模型选择的码，不再是训练时的真实标签。兼容物品集合为
 
 $$
-\hat\epsilon_t=
-\frac{x_t/\sqrt{\bar\alpha_t}-\hat x_0}
-{\sqrt{1/\bar\alpha_t-1}},
+\mathcal A(\mathcal F)
+=\{i\in\mathcal I\mid c_{i,\ell}=b_\ell,\ \forall(\ell,b_\ell)\in\mathcal F\}.
 $$
 
-$$
-x_s=\sqrt{\bar\alpha_s}\hat x_0+
-\sqrt{1-\bar\alpha_s}\hat\epsilon_t,
-\qquad s<t.
-$$
-
-这是确定性 DDIM 更新，不使用 ancestral 随机采样。最后一个前向的物品 logits 直接在全部合法物品上排序，得到 Top-20；不需要逐位置独立 rounding。
-
-对应代码：`diffuseq_sid/joint_ce.py`。
-
-## 9. 部分真实码条件的合法 beam
-
-### 9.1 Beam 状态与固定时机
-
-每个用户至多保留 $B$ 个 beam。每个 beam 保存：
-
-- 当前连续状态 $x_t$；
-- 已固定的位置—码集合 $A$；
-- 当前兼容物品集合 $\mathcal A(A)$；
-- 累计搜索分数 $S$。
-
-在反向状态序列中选取四个近似等间隔的状态，每次固定一个位置；其余状态只执行 DDIM 更新。固定后会在下一前向重新计算所有剩余位置的表示。
-
-### 9.2 码边缘分数与位置选择
-
-固定前，在当前兼容物品集合上归一化：
+每次固定前，模型在 $\mathcal A(\mathcal F)$ 上计算合法物品概率，并由此得到自由位置 $\ell$ 上码值 $a$ 的对数边缘分数：
 
 $$
-p(i\mid A)=
-\operatorname{softmax}_{i\in\mathcal A(A)}s_\theta(i).
+m_\ell(a)
+=\log\sum_{\substack{i\in\mathcal A(\mathcal F)\\c_{i,\ell}=a}}
+p_\theta(i\mid h,z_t,t,\mathcal F).
 $$
 
-自由位置 $\ell$ 上码值 $a$ 的对数边缘分数为：
+算法选择最置信的自由位置，用 $m_\ell(a)$ 扩展并累计 beam 分数，每位用户最多保留 $B$ 个候选，其中 $B$ 为 beam 宽度。
+
+固定新码后立即收缩 $\mathcal A(\mathcal F)$，所以不可能从不兼容物品中继续扩展。执行 DDIM 更新时，固定位置的干净表示预测被替换为对应码嵌入：
 
 $$
-M_\ell(a)=
-\log\sum_{i\in\mathcal A(A),\ c_{i,\ell}=a}p(i\mid A).
+\hat y_{0,\ell}\leftarrow\Phi_\ell[b_\ell],
+\qquad (\ell,b_\ell)\in\mathcal F.
 $$
 
-位置置信度定义为：
+下一前向中，`clean` 直接输入这些干净码嵌入；`renoise` 输入相应的连续加噪状态。未固定位置仍由网络重新预测，因此后续表示可以响应已经确定的码。
 
-$$
-q_\ell=\max_a M_\ell(a),
-$$
+当 $D$ 个位置全部固定后，每个 beam 的 $\mathcal A(\mathcal F)$ 只剩一个真实物品。最终按累计 beam 分数排序并去除重复物品，因而推荐结果天然满足 SID 组合合法性。
 
-选择 $q_\ell$ 最大的自由位置。每个候选扩展的累计分数为：
+## 8. 训练与推理的对应关系
 
-$$
-S_{\mathrm{new}}=S+M_\ell(a).
-$$
+| 环节 | 训练 | 推理 |
+|---|---|---|
+| 历史条件 | 真实历史，保持干净 | 用户真实历史，保持干净 |
+| 目标输入 | 从真实 $y_0(i^*)$ 构造的随机时间状态 | 从高斯噪声开始的反向状态 |
+| 网络调用 | 每条样本一次随机 $t$ 前向 | 多次反向调用同一网络 |
+| 部分码条件 | 随机揭示真实目标码 | 逐步固定模型预测的码 |
+| 监督或搜索依据 | 兼容合法物品上的联合 CE | 合法物品分数及其诱导的码边缘分数 |
+| 最终输出 | 不直接生成推荐列表 | 普通排序或合法 beam 的 Top-$k$ 物品 |
 
-实现先在各被选择位置生成候选，再按用户保留累计分数最高的至多 $B$ 个 beam。
+训练揭示真实码、推理固定预测码，两者之间仍存在暴露差异；合法化只保证输出是真实物品，不保证早期固定的码正确。
 
-### 9.3 合法化、连续状态更新与最终物品
+## 9. 与相关方法的关系及当前边界
 
-固定新码后，立即更新兼容物品集合：
+- **与 DiffuSeq 的关系**：保留连续高斯状态、干净表示预测和 Transformer 去噪框架；当前推荐训练目标改为合法物品联合 CE，而不是 MSE 主导的重建目标。
+- **与 DiffuRec 的关系**：借鉴通过物品分类概率参与扩散训练和推理的思路，但当前物品表示与分数仍由多个 SID 位置分解得到。
+- **与 TIGER 的关系**：都采用 SID 表示物品；当前模型不是自回归 teacher forcing，也没有显式链式条件概率分解。
+- **与 LLaDA-Rec 的关系**：借鉴部分码条件和逐步合法化生成，但连续高斯状态与离散吸收态扩散在数学上并不等价。
 
-$$
-\mathcal A_{\mathrm{new}}=
-\{i\in\mathcal A(A):c_{i,\ell}=a\}.
-$$
+当前版本应准确理解为：
 
-执行 DDIM 前，已固定位置的 $\hat x_0$ 被替换为对应生成器码嵌入，未固定位置保留网络输出：
+> **固定 RQ-SID 上，以干净历史为条件、以合法物品联合 CE 训练的连续高斯生成模型，使用加和物品读出，并支持普通 DDIM 与部分条件合法 beam 两种推理方式。**
 
-$$
-\hat x_{0,j}=
-\begin{cases}
-\Phi_j[c_j],&j\in A_{\mathrm{new}},\\
-f_\theta(\cdot)_j,&j\notin A_{\mathrm{new}}.
-\end{cases}
-$$
-
-下一前向中，`clean` 直接输入固定码嵌入；`renoise` 使用连续加噪状态。四位全部固定后，每个 beam 的兼容集合恰好剩一个真实物品。最后按累计分数排序，并对同一用户的重复物品去重。
-
-这些分数是**合法物品后验诱导的码边缘分数**，不是 LLaDA-Rec 的全词表 token 对数概率，也不是 TIGER 的精确链式联合概率。训练时揭示码来自真实标签，推理时固定码来自模型自身预测，因此 exposure bias 仍存在。
-
-对应代码：`diffuseq_sid/partial_context.py`。
-
-## 10. 评估协议
-
-### 10.1 训练过程中的固定诊断
-
-`train.py` 默认评估首批 512 名测试用户，并对同一批历史做跨样本置换，保持目标不变，形成正常／打乱历史配对。
-
-报告内容包括：
-
-- 在最高噪状态 $t=T-1$ 揭示 0 位真实目标码时的终端联合 CE、Recall@20、NDCG@20；`clean／renoise` 还评估揭示 2 位的对应指标；
-- 普通 DDIM 完整链的 NLL、Recall@20、NDCG@20 和预测分布熵；
-- 正常／打乱历史的 Top-20 重叠和输出表示变化；
-- 训练侧随机子序列审计指标。
-
-训练侧随机子序列审计沿用原采样器，可能使用验证目标，但**不参与参数拟合、学习率调度或 checkpoint 选择**；完整前缀拟合数据不追加验证目标。
-
-### 10.2 独立评估入口
-
-`evaluate.py` 支持普通链和 clean／renoise beam，报告 Recall@1／4／10／20、NDCG@20、Top-1 不同物品数、Top-20 并集物品数、正常／打乱历史 Top-20 重叠和空槽率。普通链另报告 NLL；beam 不计算该 NLL。
-
-合法率、较低 NLL 或较高目标自恢复准确率都不能单独证明推荐有效。当前 Beauty held-out 结果仍是负结果，本文档描述的是实现现状，不宣称性能修复。
-
-对应代码：`train.py`、`evaluate.py`。
-
-## 11. 当前模型的明确边界
-
-当前版本是：
-
-- 固定 RQ-SID 上的连续高斯生成模型；
-- 干净历史与目标连续状态拼接的双向 Transformer；
-- 随机时间步单次前向、合法物品联合 CE 训练；
-- 加和物品读出；
-- 普通 DDIM 与部分条件合法 beam 两种推理路径。
-
-当前版本不是：
-
-- 离散吸收态扩散；
-- 原 DiffuSeq 的 MSE 主导训练配置；
-- 独立全秩物品分类头；
-- TIGER 式左到右 teacher-forcing 链式分解；
-- 已验证有效的 Beauty 推荐模型。
-
-实现仅支持单进程、单 GPU、FP32，不承诺不同硬件或依赖版本下逐位一致。
+SID 合法性由映射和候选集合保证，但条件依赖、泛化能力和反向迭代是否有效仍需实验验证。当前 Beauty 结果尚未证明该设计能形成有效推荐，本文不构成性能声明。
