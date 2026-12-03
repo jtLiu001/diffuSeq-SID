@@ -1,0 +1,37 @@
+{
+  "name": "Beauty clean full-prefix 1k reference",
+  "data": "data/processed/beauty_sequences.pt",
+  "asset_dir": "assets/beauty_rqvae_50k_seed102",
+  "model": {
+    "codebook_size": 256,
+    "n_layers": 3,
+    "embedding_dim": 128,
+    "max_history_length": 20,
+    "hidden_t_dim": 128,
+    "hidden_size": 256,
+    "num_hidden_layers": 4,
+    "num_attention_heads": 4,
+    "intermediate_size": 1024,
+    "dropout": 0.1,
+    "reveal_condition": true
+  },
+  "diffusion": {
+    "diffusion_steps": 32,
+    "noise_schedule": "trunc_lin",
+    "rescale_timesteps": true
+  },
+  "training": {
+    "context_mode": "clean",
+    "steps": 1000,
+    "scheduler_steps": null,
+    "batch_size": 1024,
+    "eval_size": 512,
+    "eval_every": 250,
+    "workers": 4,
+    "learning_rate": 0.0001,
+    "weight_decay": 0.0,
+    "score": "dot",
+    "nfe": 20,
+    "seed": 102
+  }
+}

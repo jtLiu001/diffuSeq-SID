@@ -1,0 +1,28 @@
+{
+  "name": "Beauty RQ-VAE 50k, original recipe",
+  "features": "data/processed/beauty_item_features.npy",
+  "model": {
+    "input_dim": 768,
+    "embed_dim": 32,
+    "hidden_dims": [512, 256, 128],
+    "codebook_size": 256,
+    "codebook_kmeans_init": true,
+    "codebook_normalize": false,
+    "codebook_sim_vq": false,
+    "codebook_mode": "ROTATION_TRICK",
+    "n_layers": 3,
+    "commitment_weight": 0.25,
+    "n_cat_features": 0
+  },
+  "training": {
+    "iterations": 50000,
+    "batch_size": 64,
+    "learning_rate": 0.0005,
+    "weight_decay": 0.01,
+    "gumbel_temperature": 0.2,
+    "kmeans_init_items": 20000,
+    "save_every": 5000,
+    "workers": 0,
+    "seed": 102
+  }
+}

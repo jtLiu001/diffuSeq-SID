@@ -1,0 +1,18 @@
+{
+  "package": "DiffuSeq-SID-standalone",
+  "format_version": 2,
+  "entrypoints": {
+    "prepare_sequences": "scripts/prepare_beauty.py",
+    "prepare_features": "scripts/prepare_item_features.py",
+    "train_rqvae": "train_rqvae.py",
+    "export_sid": "export_sid.py",
+    "train_generator": "train.py",
+    "evaluate": "evaluate.py",
+    "tokenizer_smoke": "tests/tokenizer_smoke_test.py",
+    "generator_smoke": "tests/smoke_test.py",
+    "independence_audit": "scripts/check_independence.py"
+  },
+  "bundled_external_assets": [],
+  "design": "DESIGN.md",
+  "excluded": "datasets, pretrained weights, generated SID tables, checkpoints, logs, other baselines and reference repositories"
+}
